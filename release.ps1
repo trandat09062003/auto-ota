@@ -40,3 +40,4 @@ if ($LASTEXITCODE -eq 0) {
 }
 
 Write-Host "Published $tag to https://github.com/$repo/releases/tag/$tag" -ForegroundColor Green
+
