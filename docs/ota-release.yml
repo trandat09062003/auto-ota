@@ -1,0 +1,96 @@
+name: Build & Publish ESP32-S3 OTA Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract firmware version from version.h
+        id: ver
+        run: |
+          VERSION=$(grep -E '^#define[[:space:]]+FW_VERSION' version.h | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$VERSION" ]; then
+            echo "Could not extract FW_VERSION from version.h"
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip if release tag already exists (non-manual)
+        if: steps.ver.outputs.exists == 'true' && github.event_name != 'workflow_dispatch'
+        run: |
+          echo "Release ${{ steps.ver.outputs.tag }} already exists. Bump FW_VERSION in version.h to publish a new OTA release."
+
+      - name: Setup Arduino CLI
+        if: steps.ver.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Cache Arduino ESP32 core
+        if: steps.ver.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
+        uses: actions/cache@v4
+        with:
+          path: ~/.arduino15
+          key: arduino-esp32-3.3.11-${{ runner.os }}
+
+      - name: Install ESP32 core 3.3.11
+        if: steps.ver.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          arduino-cli config init --overwrite || true
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.11
+
+      - name: Compile ESP32-S3 firmware
+        if: steps.ver.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p build dist
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=app3M_fat9M_16MB \
+            --output-dir build \
+            .
+          cp build/esp32.esp32.esp32s3/auto-ota.ino.bin dist/firmware.bin
+          cat > dist/manifest.json <<EOF
+          {
+            "version": "${{ steps.ver.outputs.version }}",
+            "tag": "${{ steps.ver.outputs.tag }}",
+            "bin_url": "https://github.com/${{ github.repository }}/releases/download/${{ steps.ver.outputs.tag }}/firmware.bin",
+            "commit": "${{ github.sha }}"
+          }
+          EOF
+          cat dist/manifest.json
+
+      - name: Publish GitHub Release
+        if: steps.ver.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/firmware.bin dist/manifest.json --clobber
+          else
+            gh release create "$TAG" dist/firmware.bin dist/manifest.json \
+              --title "ESP32-S3 Auto-OTA ${TAG}" \
+              --notes "Automated OTA firmware build for commit ${{ github.sha }}" \
+              --latest
+          fi
+
